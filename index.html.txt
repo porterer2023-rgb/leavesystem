@@ -1,0 +1,851 @@
+import React, { useState, useEffect, useMemo } from 'react';
+import { Calendar, User, LogOut, Settings, Users, ShieldAlert, Download, Clock, CheckCircle, AlertCircle, X, ChevronLeft, ChevronRight, Ban, Palmtree, StopCircle } from 'lucide-react';
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInAnonymously, onAuthStateChanged, signInWithCustomToken } from 'firebase/auth';
+import { getFirestore, collection, onSnapshot, doc, setDoc, deleteDoc, updateDoc } from 'firebase/firestore';
+
+// --- Firebase Initialization ---
+const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'shift-request-app';
+
+// --- Demo Data ---
+const DEMO_USERS = {
+  'user1': { password: 'pass1', role: 'user', name: 'พยาบาล A' },
+  'user2': { password: 'pass2', role: 'user', name: 'พยาบาล B' },
+  'admin': { password: 'admin', role: 'admin', name: 'ผู้ดูแลระบบ' }
+};
+
+// --- Helper Functions ---
+const getDaysInMonth = (year, month) => new Date(year, month + 1, 0).getDate();
+const getFirstDayOfMonth = (year, month) => new Date(year, month, 1).getDay();
+const formatDate = (date) => {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+};
+
+export default function App() {
+  // --- Firebase Auth State ---
+  const [firebaseUser, setFirebaseUser] = useState(null);
+  const [isDbReady, setIsDbReady] = useState(false);
+
+  // --- App State ---
+  const [currentUser, setCurrentUser] = useState(null); // { username, name, role }
+  const [currentMonth, setCurrentMonth] = useState(new Date());
+  
+  // --- Data State (Firestore) ---
+  const [requests, setRequests] = useState([]);
+  const [dbUsers, setDbUsers] = useState([]);
+  const [restrictions, setRestrictions] = useState([]);
+
+  // --- UI State ---
+  const [loginForm, setLoginForm] = useState({ username: '', password: '' });
+  const [toast, setToast] = useState({ show: false, message: '', type: 'info' });
+  const [modalState, setModalState] = useState({ type: null, data: null }); // 'request', 'users', 'restrictions'
+
+  // --- 1. Initialize Firebase Auth ---
+  useEffect(() => {
+    const initAuth = async () => {
+      try {
+        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+          await signInWithCustomToken(auth, __initial_auth_token);
+        } else {
+          await signInAnonymously(auth);
+        }
+      } catch (err) {
+        console.error("Auth Error:", err);
+        showToast("เกิดข้อผิดพลาดในการเชื่อมต่อระบบ", "error");
+      }
+    };
+    initAuth();
+
+    const unsubscribe = onAuthStateChanged(auth, (user) => {
+      setFirebaseUser(user);
+      if (user) setIsDbReady(true);
+    });
+    return () => unsubscribe();
+  }, []);
+
+  // --- 2. Fetch Data from Firestore ---
+  useEffect(() => {
+    if (!isDbReady || !firebaseUser) return;
+
+    const reqRef = collection(db, 'artifacts', appId, 'public', 'data', 'requests');
+    const usersRef = collection(db, 'artifacts', appId, 'public', 'data', 'users');
+    const restRef = collection(db, 'artifacts', appId, 'public', 'data', 'restrictions');
+
+    const unsubReq = onSnapshot(reqRef, (snap) => {
+      setRequests(snap.docs.map(d => ({ id: d.id, ...d.data() })));
+    }, (err) => console.error("Req err:", err));
+
+    const unsubUsers = onSnapshot(usersRef, (snap) => {
+      setDbUsers(snap.docs.map(d => ({ id: d.id, ...d.data() })));
+    }, (err) => console.error("User err:", err));
+
+    const unsubRest = onSnapshot(restRef, (snap) => {
+      setRestrictions(snap.docs.map(d => ({ id: d.id, ...d.data() })));
+    }, (err) => console.error("Rest err:", err));
+
+    return () => { unsubReq(); unsubUsers(); unsubRest(); };
+  }, [isDbReady, firebaseUser]);
+
+  // --- 3. Auto-Confirm Logic ---
+  // If a pending request is the oldest and there are no confirmed requests, make it confirmed.
+  useEffect(() => {
+    if (!currentUser || currentUser.role !== 'admin') return; // Let admin handle the auto-confirming to avoid multi-client race conditions
+    
+    const pendingReqs = requests.filter(r => r.status === 'pending');
+    pendingReqs.forEach(async (pending) => {
+      const dateReqs = requests.filter(r => r.date === pending.date);
+      const confirmedOfSameType = dateReqs.filter(r => r.type === pending.type && r.status === 'confirmed');
+      
+      if (confirmedOfSameType.length === 0) {
+        const sameTypePending = dateReqs
+          .filter(r => r.type === pending.type && r.status === 'pending')
+          .sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
+        
+        if (sameTypePending[0] && sameTypePending[0].id === pending.id) {
+          // Promote to confirmed
+          const docRef = doc(db, 'artifacts', appId, 'public', 'data', 'requests', pending.id);
+          await updateDoc(docRef, { status: 'confirmed' }).catch(console.error);
+        }
+      }
+    });
+  }, [requests, currentUser]);
+
+  // --- Toast Helper ---
+  const showToast = (message, type = 'info') => {
+    setToast({ show: true, message, type });
+    setTimeout(() => setToast({ show: false, message: '', type: 'info' }), 3000);
+  };
+
+  // --- Auth Handlers ---
+  const handleLogin = (e) => {
+    e.preventDefault();
+    let user = DEMO_USERS[loginForm.username];
+    
+    if (!user) {
+      const dbUser = dbUsers.find(u => u.userId === loginForm.username);
+      if (dbUser && dbUser.password === loginForm.password) {
+        user = { role: dbUser.role, name: dbUser.name };
+      }
+    }
+
+    if (user && user.password === loginForm.password) {
+      setCurrentUser({ username: loginForm.username, ...user });
+      showToast(`ยินดีต้อนรับ ${user.name}`, 'success');
+    } else {
+      showToast('ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง', 'error');
+    }
+  };
+
+  const handleLogout = () => {
+    setCurrentUser(null);
+    setLoginForm({ username: '', password: '' });
+    showToast('ออกจากระบบเรียบร้อย');
+  };
+
+  // --- Logic Helpers ---
+  const isDateRestricted = (dateStr, requestType) => {
+    const date = new Date(dateStr + 'T00:00:00');
+    const monthStr = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`;
+    
+    const monthRest = restrictions.find(r => r.restrictionType === 'month' && r.month === monthStr && !r.enabled && (r.requestTypeRestriction === requestType || r.requestTypeRestriction === 'both'));
+    const dateRest = restrictions.find(r => r.restrictionType === 'date' && r.date === dateStr && !r.enabled && (r.requestTypeRestriction === requestType || r.requestTypeRestriction === 'both'));
+    
+    return monthRest || dateRest;
+  };
+
+  const checkWeekendWarning = (userId, dateStr) => {
+    const date = new Date(dateStr + 'T00:00:00');
+    const dayOfWeek = date.getDay();
+    if (dayOfWeek !== 0 && dayOfWeek !== 6) return null;
+    
+    const monthStr = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`;
+    const userWeekendReqs = requests.filter(r => {
+      if (r.userId !== userId || !r.date.startsWith(monthStr) || r.status !== 'confirmed') return false;
+      const reqDate = new Date(r.date + 'T00:00:00');
+      const reqDay = reqDate.getDay();
+      return reqDay === 0 || reqDay === 6;
+    });
+    
+    if (userWeekendReqs.length >= 2) {
+      return `⚠️ คุณขอวันหยุดในวันเสาร์-อาทิตย์ไปแล้ว ${userWeekendReqs.length} วัน ในเดือนนี้`;
+    }
+    return null;
+  };
+
+  // --- Export Data ---
+  const handleExport = () => {
+    if (requests.length === 0) return showToast('ไม่มีข้อมูลให้ส่งออก', 'error');
+    
+    const headers = ['วันที่', 'ชื่อผู้ใช้', 'รหัสผู้ใช้', 'ประเภท', 'สถานะ', 'หมายเหตุ', 'วันที่กดขอ'];
+    const csvContent = "data:text/csv;charset=utf-8,\uFEFF" + 
+      headers.join(",") + "\n" +
+      requests.map(r => {
+        const type = r.type === 'stop' ? 'Stop' : 'Vacation';
+        const status = r.status === 'confirmed' ? 'ยืนยันแล้ว' : 'รอยืนยัน';
+        const date = new Date(r.createdAt).toLocaleString('th-TH');
+        return `"${r.date}","${r.username}","${r.userId}","${type}","${status}","${r.note || ''}","${date}"`;
+      }).join("\n");
+
+    const encodedUri = encodeURI(csvContent);
+    const link = document.createElement("a");
+    link.setAttribute("href", encodedUri);
+    link.setAttribute("download", `shift-requests-${formatDate(new Date())}.csv`);
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    showToast('ส่งออกข้อมูลสำเร็จ', 'success');
+  };
+
+  // --- Render Components ---
+  if (!currentUser) {
+    return (
+      <div className="min-h-screen bg-gradient-to-br from-blue-50 to-slate-100 flex items-center justify-center p-4 font-sans">
+        <div className="bg-white rounded-2xl shadow-xl w-full max-w-md overflow-hidden">
+          <div className="bg-gradient-to-br from-blue-600 to-blue-800 p-8 text-center">
+            <div className="w-20 h-20 bg-white/20 rounded-full mx-auto flex items-center justify-center mb-4 backdrop-blur-sm">
+              <Calendar className="w-10 h-10 text-white" />
+            </div>
+            <h2 className="text-2xl font-bold text-white mb-2">ยินดีต้อนรับ</h2>
+            <p className="text-blue-100">เข้าสู่ระบบขอเวรแบบปฏิทิน</p>
+          </div>
+          <form onSubmit={handleLogin} className="p-8">
+            <div className="space-y-4">
+              <div>
+                <label className="flex items-center gap-2 text-sm font-semibold text-slate-700 mb-1">
+                  <User className="w-4 h-4 text-blue-600" /> ชื่อผู้ใช้
+                </label>
+                <input 
+                  type="text" required
+                  className="w-full p-3 border-2 border-slate-200 rounded-xl focus:border-blue-600 focus:ring-4 focus:ring-blue-600/10 transition"
+                  placeholder="กรอกชื่อผู้ใช้"
+                  value={loginForm.username}
+                  onChange={e => setLoginForm({...loginForm, username: e.target.value})}
+                />
+              </div>
+              <div>
+                <label className="flex items-center gap-2 text-sm font-semibold text-slate-700 mb-1">
+                  <Settings className="w-4 h-4 text-blue-600" /> รหัสผ่าน
+                </label>
+                <input 
+                  type="password" required
+                  className="w-full p-3 border-2 border-slate-200 rounded-xl focus:border-blue-600 focus:ring-4 focus:ring-blue-600/10 transition"
+                  placeholder="กรอกรหัสผ่าน"
+                  value={loginForm.password}
+                  onChange={e => setLoginForm({...loginForm, password: e.target.value})}
+                />
+              </div>
+            </div>
+
+            <div className="mt-6 bg-blue-50 p-4 rounded-xl border border-blue-100 text-sm">
+              <p className="font-semibold text-blue-800 mb-1 flex items-center gap-2"><AlertCircle className="w-4 h-4"/> ทดลองใช้งาน</p>
+              <ul className="text-slate-600 space-y-1 ml-6 list-disc">
+                <li>พยาบาล: <code className="bg-white px-1 rounded">user1</code> / <code className="bg-white px-1 rounded">pass1</code></li>
+                <li>พยาบาล: <code className="bg-white px-1 rounded">user2</code> / <code className="bg-white px-1 rounded">pass2</code></li>
+                <li>ผู้ดูแลระบบ: <code className="bg-white px-1 rounded">admin</code> / <code className="bg-white px-1 rounded">admin</code></li>
+              </ul>
+            </div>
+
+            <button type="submit" className="w-full mt-6 bg-blue-600 hover:bg-blue-700 text-white font-semibold p-3 rounded-xl transition shadow-lg shadow-blue-600/30 flex items-center justify-center gap-2">
+              <LogOut className="w-5 h-5 rotate-180" /> เข้าสู่ระบบ
+            </button>
+          </form>
+        </div>
+        {toast.show && <Toast message={toast.message} type={toast.type} />}
+      </div>
+    );
+  }
+
+  return (
+    <div className="min-h-screen bg-slate-50 font-sans text-slate-800 pb-20">
+      {/* Header */}
+      <header className="bg-white shadow-sm border-b border-slate-200 sticky top-0 z-10">
+        <div className="max-w-6xl mx-auto px-4 py-3 flex justify-between items-center">
+          <div className="flex items-center gap-3">
+            <div className="bg-blue-600 p-2 rounded-lg"><Calendar className="w-6 h-6 text-white" /></div>
+            <div>
+              <h1 className="font-bold text-lg text-blue-900 leading-tight">ระบบขอเวรปฏิทิน</h1>
+              <p className="text-xs text-slate-500">โรงพยาบาลสาธิต</p>
+            </div>
+          </div>
+          <div className="flex items-center gap-4">
+            <div className="text-right hidden sm:block">
+              <p className="text-sm font-bold text-blue-600">{currentUser.name}</p>
+              <p className="text-xs text-slate-500">{currentUser.role === 'admin' ? 'ผู้ดูแลระบบ' : 'พยาบาล'}</p>
+            </div>
+            <button onClick={handleLogout} className="p-2 text-slate-400 hover:text-red-500 hover:bg-red-50 rounded-lg transition">
+              <LogOut className="w-5 h-5" />
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <main className="max-w-6xl mx-auto px-4 py-6 space-y-6">
+        {/* Admin Actions */}
+        {currentUser.role === 'admin' && (
+          <div className="bg-white p-4 rounded-2xl shadow-sm border border-slate-200 flex flex-wrap gap-3">
+            <button onClick={() => setModalState({ type: 'users' })} className="flex-1 sm:flex-none flex items-center justify-center gap-2 bg-slate-100 hover:bg-slate-200 text-slate-700 px-4 py-2 rounded-xl text-sm font-semibold transition">
+              <Users className="w-4 h-4" /> จัดการสมาชิก
+            </button>
+            <button onClick={() => setModalState({ type: 'restrictions' })} className="flex-1 sm:flex-none flex items-center justify-center gap-2 bg-orange-50 hover:bg-orange-100 text-orange-700 px-4 py-2 rounded-xl text-sm font-semibold transition">
+              <Ban className="w-4 h-4" /> จัดการข้อจำกัด
+            </button>
+            <button onClick={handleExport} className="flex-1 sm:flex-none flex items-center justify-center gap-2 bg-green-50 hover:bg-green-100 text-green-700 px-4 py-2 rounded-xl text-sm font-semibold transition">
+              <Download className="w-4 h-4" /> ส่งออก Data
+            </button>
+          </div>
+        )}
+
+        {/* Calendar Section */}
+        <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-4 md:p-6">
+          <div className="flex justify-between items-center mb-6">
+            <h2 className="text-xl font-bold text-slate-800 flex items-center gap-2">
+              <Calendar className="w-5 h-5 text-blue-600" /> ปฏิทินขอเวร {currentUser.role === 'admin' && <span className="text-xs bg-purple-100 text-purple-700 px-2 py-1 rounded-full">Admin View</span>}
+            </h2>
+            <div className="flex items-center gap-2">
+              <button onClick={() => setCurrentMonth(new Date(currentMonth.getFullYear(), currentMonth.getMonth() - 1))} className="p-2 rounded-lg hover:bg-slate-100 text-slate-600"><ChevronLeft className="w-5 h-5"/></button>
+              <span className="font-semibold text-slate-700 min-w-[120px] text-center">
+                {currentMonth.toLocaleDateString('th-TH', { month: 'long', year: 'numeric' })}
+              </span>
+              <button onClick={() => setCurrentMonth(new Date(currentMonth.getFullYear(), currentMonth.getMonth() + 1))} className="p-2 rounded-lg hover:bg-slate-100 text-slate-600"><ChevronRight className="w-5 h-5"/></button>
+            </div>
+          </div>
+
+          <CalendarGrid 
+            currentMonth={currentMonth} 
+            requests={requests}
+            restrictions={restrictions}
+            onDayClick={(dateStr) => setModalState({ type: 'request', data: dateStr })}
+          />
+        </div>
+
+        {/* Recent Requests */}
+        <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-4 md:p-6">
+          <h3 className="text-lg font-bold text-slate-800 flex items-center gap-2 mb-4">
+            <Clock className="w-5 h-5 text-blue-600" /> {currentUser.role === 'admin' ? 'รายการคำขอทั้งหมด (ล่าสุด)' : 'รายการคำขอล่าสุดของคุณ'}
+          </h3>
+          <RecentList 
+            requests={requests} 
+            currentUser={currentUser} 
+          />
+        </div>
+      </main>
+
+      {/* Modals */}
+      {modalState.type === 'request' && (
+        <RequestModal 
+          dateStr={modalState.data}
+          currentUser={currentUser}
+          requests={requests}
+          restrictions={restrictions}
+          onClose={() => setModalState({ type: null })}
+          checkWeekendWarning={checkWeekendWarning}
+          showToast={showToast}
+        />
+      )}
+      {modalState.type === 'users' && currentUser.role === 'admin' && (
+        <UsersModal dbUsers={dbUsers} onClose={() => setModalState({ type: null })} showToast={showToast} />
+      )}
+      {modalState.type === 'restrictions' && currentUser.role === 'admin' && (
+        <RestrictionsModal restrictions={restrictions} onClose={() => setModalState({ type: null })} showToast={showToast} />
+      )}
+
+      {toast.show && <Toast message={toast.message} type={toast.type} />}
+    </div>
+  );
+}
+
+// --- Sub Components ---
+
+function CalendarGrid({ currentMonth, requests, restrictions, onDayClick }) {
+  const year = currentMonth.getFullYear();
+  const month = currentMonth.getMonth();
+  const daysInMonth = getDaysInMonth(year, month);
+  const firstDay = getFirstDayOfMonth(year, month);
+  const prevMonthDays = getDaysInMonth(year, month - 1);
+
+  const days = [];
+  
+  // Previous month padding
+  for (let i = firstDay - 1; i >= 0; i--) {
+    days.push({ day: prevMonthDays - i, isCurrentMonth: false });
+  }
+  // Current month
+  for (let i = 1; i <= daysInMonth; i++) {
+    days.push({ day: i, isCurrentMonth: true, dateStr: formatDate(new Date(year, month, i)) });
+  }
+  // Next month padding
+  const remaining = 42 - days.length;
+  for (let i = 1; i <= remaining; i++) {
+    days.push({ day: i, isCurrentMonth: false });
+  }
+
+  const isDateRestricted = (dateStr, reqType) => {
+    const monthStr = dateStr.substring(0, 7);
+    const mRest = restrictions.find(r => r.restrictionType === 'month' && r.month === monthStr && !r.enabled && (r.requestTypeRestriction === reqType || r.requestTypeRestriction === 'both'));
+    const dRest = restrictions.find(r => r.restrictionType === 'date' && r.date === dateStr && !r.enabled && (r.requestTypeRestriction === reqType || r.requestTypeRestriction === 'both'));
+    return mRest || dRest;
+  };
+
+  return (
+    <div>
+      <div className="grid grid-cols-7 gap-1 md:gap-2 mb-2">
+        {['อา', 'จ', 'อ', 'พ', 'พฤ', 'ศ', 'ส'].map((d, i) => (
+          <div key={d} className={`text-center text-xs md:text-sm font-bold ${i === 0 || i === 6 ? 'text-red-500' : 'text-slate-500'}`}>{d}</div>
+        ))}
+      </div>
+      <div className="grid grid-cols-7 gap-1 md:gap-2">
+        {days.map((d, idx) => {
+          if (!d.isCurrentMonth) {
+            return <div key={idx} className="min-h-[80px] md:min-h-[120px] bg-slate-50 rounded-xl p-2 opacity-50 border border-transparent"><span className="text-slate-400 font-semibold">{d.day}</span></div>;
+          }
+
+          const isWeekend = new Date(d.dateStr).getDay() === 0 || new Date(d.dateStr).getDay() === 6;
+          const dayReqs = requests.filter(r => r.date === d.dateStr);
+          const confirmed = dayReqs.filter(r => r.status === 'confirmed');
+          const pending = dayReqs.filter(r => r.status === 'pending');
+          
+          const stopRest = isDateRestricted(d.dateStr, 'stop');
+          const vacRest = isDateRestricted(d.dateStr, 'vacation');
+          const isDisabled = stopRest && vacRest;
+
+          return (
+            <div 
+              key={idx} 
+              onClick={() => onDayClick(d.dateStr)}
+              className={`min-h-[80px] md:min-h-[120px] rounded-xl p-1 md:p-2 border-2 cursor-pointer transition flex flex-col
+                ${isWeekend ? 'bg-orange-50/50' : 'bg-white'} 
+                ${isDisabled ? 'border-slate-100 bg-slate-100 opacity-60' : 'border-slate-100 hover:border-blue-400 shadow-sm hover:shadow-md'}
+              `}
+            >
+              <div className="flex justify-between items-start mb-1">
+                <span className={`font-bold text-sm md:text-base ${isWeekend ? 'text-orange-600' : 'text-slate-700'}`}>{d.day}</span>
+              </div>
+              
+              <div className="flex-1 space-y-1 overflow-y-auto hide-scrollbar">
+                {isDisabled && <div className="text-[10px] md:text-xs text-red-500 font-semibold bg-red-50 rounded px-1 flex items-center"><Ban className="w-3 h-3 mr-1 inline"/> ปิดจอง</div>}
+                {!isDisabled && stopRest && <div className="text-[10px] text-orange-500 font-semibold">🚫 ห้าม Stop</div>}
+                {!isDisabled && vacRest && <div className="text-[10px] text-orange-500 font-semibold">🚫 ห้าม Vacation</div>}
+                
+                {confirmed.map(r => (
+                  <div key={r.id} className={`text-[10px] md:text-xs px-1.5 py-0.5 rounded-md font-medium truncate flex items-center gap-1 ${r.type === 'stop' ? 'bg-red-100 text-red-700' : 'bg-blue-100 text-blue-700'}`}>
+                    {r.type === 'stop' ? <StopCircle className="w-3 h-3"/> : <Palmtree className="w-3 h-3"/>} {r.username}
+                  </div>
+                ))}
+                {pending.length > 0 && (
+                  <div className="text-[10px] md:text-xs px-1.5 py-0.5 rounded-md font-medium bg-amber-100 text-amber-700 flex items-center gap-1">
+                    <Clock className="w-3 h-3"/> รอคิว ({pending.length})
+                  </div>
+                )}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+function RecentList({ requests, currentUser }) {
+  const filtered = currentUser.role === 'admin' 
+    ? [...requests].sort((a,b) => new Date(b.createdAt) - new Date(a.createdAt)).slice(0,20)
+    : requests.filter(r => r.userId === currentUser.username).sort((a,b) => new Date(b.createdAt) - new Date(a.createdAt)).slice(0,10);
+
+  if (filtered.length === 0) return <p className="text-center text-slate-500 py-8">ยังไม่มีรายการคำขอ</p>;
+
+  return (
+    <div className="space-y-3">
+      {filtered.map(req => {
+        const isStop = req.type === 'stop';
+        const isConfirmed = req.status === 'confirmed';
+        return (
+          <div key={req.id} className={`p-4 rounded-xl border flex items-center justify-between gap-4 ${isConfirmed ? 'bg-white border-slate-200' : 'bg-amber-50 border-amber-200'}`}>
+            <div>
+              <div className="flex items-center gap-2 mb-1">
+                <span className="font-bold text-slate-800">{new Date(req.date).toLocaleDateString('th-TH')}</span>
+                {currentUser.role === 'admin' && <span className="bg-slate-100 text-slate-600 px-2 py-0.5 rounded text-xs">@{req.userId}</span>}
+                <span className={`text-xs px-2 py-0.5 rounded-full font-medium ${isStop ? 'bg-red-100 text-red-700' : 'bg-blue-100 text-blue-700'}`}>
+                  {isStop ? 'Stop' : 'Vacation'}
+                </span>
+              </div>
+              <p className="text-sm text-slate-600">{req.note || 'ไม่มีหมายเหตุ'}</p>
+              <p className="text-xs text-slate-400 mt-2">กดขอเมื่อ: {new Date(req.createdAt).toLocaleString('th-TH')}</p>
+            </div>
+            <div className={`flex flex-col items-center justify-center w-16 h-16 rounded-full shrink-0 ${isConfirmed ? 'bg-green-100 text-green-600' : 'bg-amber-100 text-amber-600'}`}>
+              {isConfirmed ? <CheckCircle className="w-6 h-6 mb-1"/> : <Clock className="w-6 h-6 mb-1"/>}
+              <span className="text-[10px] font-bold">{isConfirmed ? 'ยืนยัน' : 'รอคิว'}</span>
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function RequestModal({ dateStr, currentUser, requests, restrictions, onClose, checkWeekendWarning, showToast }) {
+  const [form, setForm] = useState({ type: 'stop', note: '' });
+  const [isLoading, setIsLoading] = useState(false);
+
+  const dateObj = new Date(dateStr + 'T00:00:00');
+  const isWeekend = dateObj.getDay() === 0 || dateObj.getDay() === 6;
+
+  const monthStr = dateStr.substring(0, 7);
+  const userMonthReqs = requests.filter(r => r.userId === currentUser.username && r.status === 'confirmed' && r.date.startsWith(monthStr));
+  const existingReq = requests.find(r => r.userId === currentUser.username && r.date === dateStr);
+  
+  const allDateReqs = requests.filter(r => r.date === dateStr);
+  const confirmedReqs = allDateReqs.filter(r => r.status === 'confirmed');
+  const pendingReqs = allDateReqs.filter(r => r.status === 'pending');
+
+  const mRestStop = restrictions.find(r => r.restrictionType === 'month' && r.month === monthStr && !r.enabled && (r.requestTypeRestriction === 'stop' || r.requestTypeRestriction === 'both'));
+  const mRestVac = restrictions.find(r => r.restrictionType === 'month' && r.month === monthStr && !r.enabled && (r.requestTypeRestriction === 'vacation' || r.requestTypeRestriction === 'both'));
+  const dRestStop = restrictions.find(r => r.restrictionType === 'date' && r.date === dateStr && !r.enabled && (r.requestTypeRestriction === 'stop' || r.requestTypeRestriction === 'both'));
+  const dRestVac = restrictions.find(r => r.restrictionType === 'date' && r.date === dateStr && !r.enabled && (r.requestTypeRestriction === 'vacation' || r.requestTypeRestriction === 'both'));
+
+  const stopRestricted = mRestStop || dRestStop;
+  const vacRestricted = mRestVac || dRestVac;
+  const weekendWarnMsg = checkWeekendWarning(currentUser.username, dateStr);
+
+  const handleRequest = async (e) => {
+    e.preventDefault();
+    if (userMonthReqs.length >= 3) return showToast('โควต้าเดือนนี้เต็มแล้ว (3 ครั้ง)', 'error');
+    setIsLoading(true);
+
+    const typeExistsConfirmed = confirmedReqs.some(r => r.type === form.type);
+    const typeExistsPending = pendingReqs.some(r => r.type === form.type && r.userId !== currentUser.username);
+    const status = (typeExistsConfirmed || typeExistsPending) ? 'pending' : 'confirmed';
+
+    const newReq = {
+      date: dateStr,
+      userId: currentUser.username,
+      username: currentUser.name,
+      type: form.type,
+      note: form.note,
+      status: status,
+      createdAt: new Date().toISOString()
+    };
+
+    try {
+      const docRef = doc(collection(db, 'artifacts', appId, 'public', 'data', 'requests'));
+      await setDoc(docRef, newReq);
+      showToast(status === 'pending' ? 'คำขออยู่ในคิวรอยืนยัน' : 'ขอเวรสำเร็จ', 'success');
+      onClose();
+    } catch (err) {
+      console.error(err);
+      showToast('เกิดข้อผิดพลาด', 'error');
+    }
+    setIsLoading(false);
+  };
+
+  const handleCancel = async () => {
+    if (!existingReq) return;
+    setIsLoading(true);
+    try {
+      await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'requests', existingReq.id));
+      showToast('ยกเลิกคำขอสำเร็จ', 'success');
+      onClose();
+    } catch (err) {
+      console.error(err);
+      showToast('เกิดข้อผิดพลาด', 'error');
+    }
+    setIsLoading(false);
+  };
+
+  const getAvailableTypes = () => {
+    let types = [{v: 'stop', l: '🛑 Stop (หยุด)'}, {v: 'vacation', l: '🏖️ Vacation (พักร้อน)'}];
+    const usedTypes = confirmedReqs.map(r => r.type);
+    types = types.filter(t => !usedTypes.includes(t.v));
+    if (stopRestricted) types = types.filter(t => t.v !== 'stop');
+    if (vacRestricted) types = types.filter(t => t.v !== 'vacation');
+    return types;
+  };
+
+  const availTypes = getAvailableTypes();
+
+  // If user already requested on this day
+  if (existingReq) {
+    return (
+      <ModalLayout title={`วันที่ ${dateObj.toLocaleDateString('th-TH')}`} onClose={onClose}>
+        <div className={`p-4 rounded-xl mb-4 border ${existingReq.status === 'confirmed' ? 'bg-green-50 border-green-200' : 'bg-amber-50 border-amber-200'}`}>
+          <h4 className="font-bold mb-2">สถานะปัจจุบันของคุณ:</h4>
+          <div className="flex items-center gap-2">
+            <span className={`px-3 py-1 rounded-full text-sm font-bold ${existingReq.type === 'stop' ? 'bg-red-100 text-red-700' : 'bg-blue-100 text-blue-700'}`}>
+              {existingReq.type === 'stop' ? 'Stop' : 'Vacation'}
+            </span>
+            <span className="font-medium text-slate-700">
+              {existingReq.status === 'confirmed' ? '✅ ยืนยันแล้ว' : '⏳ รอคิว'}
+            </span>
+          </div>
+          {existingReq.status === 'pending' && (
+             <p className="text-xs text-amber-700 mt-2">มีคนขอประเภทนี้ก่อนหน้าคุณ ระบบจะรันคิวให้อัตโนมัติหากคิวก่อนหน้ายกเลิก</p>
+          )}
+        </div>
+        <button onClick={handleCancel} disabled={isLoading} className="w-full py-3 bg-red-100 hover:bg-red-200 text-red-700 font-bold rounded-xl transition">
+          {isLoading ? 'กำลังประมวลผล...' : 'ยกเลิกคำขอ / คืนสิทธิ์'}
+        </button>
+      </ModalLayout>
+    );
+  }
+
+  // If fully blocked or quota full
+  if ((stopRestricted && vacRestricted) || availTypes.length === 0 || userMonthReqs.length >= 3) {
+    return (
+      <ModalLayout title={`วันที่ ${dateObj.toLocaleDateString('th-TH')}`} onClose={onClose}>
+         <div className="p-4 bg-red-50 text-red-700 rounded-xl mb-4 text-center">
+            <Ban className="w-8 h-8 mx-auto mb-2 opacity-50" />
+            <p className="font-bold">ไม่สามารถขอเวรได้</p>
+            <p className="text-sm mt-1">
+              {userMonthReqs.length >= 3 ? 'คุณใช้สิทธิ์ครบ 3 ครั้ง/เดือนแล้ว' : 'ถูกปิดกั้น หรือมีคนขอครบทุกประเภทแล้ว'}
+            </p>
+         </div>
+      </ModalLayout>
+    );
+  }
+
+  return (
+    <ModalLayout title={`ขอเวร: วันที่ ${dateObj.toLocaleDateString('th-TH')}`} onClose={onClose}>
+      <div className="bg-blue-50 text-blue-800 p-3 rounded-xl text-sm mb-4">
+        โควต้าเดือนนี้: ใช้ไปแล้ว <strong>{userMonthReqs.length}/3</strong> ครั้ง
+      </div>
+      
+      {weekendWarnMsg && (
+        <div className="bg-orange-50 border-l-4 border-orange-500 p-3 rounded-r-xl text-sm text-orange-800 mb-4 flex gap-2">
+          <AlertCircle className="w-5 h-5 shrink-0" />
+          <p>{weekendWarnMsg}</p>
+        </div>
+      )}
+
+      {pendingReqs.length > 0 && (
+         <div className="bg-amber-50 border-l-4 border-amber-500 p-3 rounded-r-xl text-sm text-amber-800 mb-4">
+           <strong>⚠️ มีคนรอคิวอยู่วันนี้ {pendingReqs.length} คน</strong><br/>
+           หากประเภทที่คุณเลือกซ้ำกับคิว คุณจะถูกจัดให้อยู่ในสถานะ "รอคิว"
+         </div>
+      )}
+
+      <form onSubmit={handleRequest} className="space-y-4">
+        <div>
+          <label className="block text-sm font-semibold mb-1">ประเภท</label>
+          <select 
+            value={form.type} 
+            onChange={(e) => setForm({...form, type: e.target.value})}
+            className="w-full p-3 border-2 border-slate-200 rounded-xl focus:border-blue-600 outline-none"
+          >
+            {availTypes.map(t => <option key={t.v} value={t.v}>{t.l}</option>)}
+          </select>
+        </div>
+        <div>
+          <label className="block text-sm font-semibold mb-1">หมายเหตุ (ถ้ามี)</label>
+          <textarea 
+            value={form.note}
+            onChange={(e) => setForm({...form, note: e.target.value})}
+            className="w-full p-3 border-2 border-slate-200 rounded-xl focus:border-blue-600 outline-none h-24 resize-none"
+            placeholder="เหตุผลการขอหยุด..."
+          />
+        </div>
+        <button type="submit" disabled={isLoading} className="w-full py-3 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-xl transition shadow-lg shadow-blue-600/20">
+          {isLoading ? 'กำลังประมวลผล...' : 'ยืนยันการขอเวร'}
+        </button>
+      </form>
+    </ModalLayout>
+  );
+}
+
+function UsersModal({ dbUsers, onClose, showToast }) {
+  const [form, setForm] = useState({ userId: '', name: '', password: '', role: 'user' });
+  const [isLoading, setIsLoading] = useState(false);
+
+  const handleAdd = async (e) => {
+    e.preventDefault();
+    setIsLoading(true);
+    try {
+      const docRef = doc(collection(db, 'artifacts', appId, 'public', 'data', 'users'));
+      await setDoc(docRef, { ...form, createdAt: new Date().toISOString() });
+      showToast('เพิ่มผู้ใช้งานสำเร็จ', 'success');
+      setForm({ userId: '', name: '', password: '', role: 'user' });
+    } catch (err) {
+      showToast('เกิดข้อผิดพลาด', 'error');
+    }
+    setIsLoading(false);
+  };
+
+  const handleDelete = async (id) => {
+    if(!window.confirm('ยืนยันการลบผู้ใช้นี้?')) return;
+    try {
+      await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'users', id));
+      showToast('ลบสำเร็จ', 'success');
+    } catch (err) {
+      showToast('เกิดข้อผิดพลาด', 'error');
+    }
+  };
+
+  return (
+    <ModalLayout title="จัดการผู้ใช้งาน" onClose={onClose} width="max-w-2xl">
+      <div className="grid md:grid-cols-2 gap-6">
+        <div>
+          <h4 className="font-bold mb-3">เพิ่มผู้ใช้งานใหม่</h4>
+          <form onSubmit={handleAdd} className="space-y-3 bg-slate-50 p-4 rounded-xl border border-slate-200">
+            <input required type="text" placeholder="รหัสพนักงาน/Username" value={form.userId} onChange={e=>setForm({...form, userId: e.target.value})} className="w-full p-2 border rounded-lg" />
+            <input required type="text" placeholder="ชื่อ-นามสกุล" value={form.name} onChange={e=>setForm({...form, name: e.target.value})} className="w-full p-2 border rounded-lg" />
+            <input required type="password" placeholder="รหัสผ่าน" value={form.password} onChange={e=>setForm({...form, password: e.target.value})} className="w-full p-2 border rounded-lg" />
+            <select value={form.role} onChange={e=>setForm({...form, role: e.target.value})} className="w-full p-2 border rounded-lg">
+              <option value="user">ผู้ใช้งาน (พยาบาล)</option>
+              <option value="admin">ผู้ดูแลระบบ</option>
+            </select>
+            <button type="submit" disabled={isLoading} className="w-full bg-blue-600 text-white p-2 rounded-lg font-bold">เพิ่ม</button>
+          </form>
+        </div>
+        <div>
+          <h4 className="font-bold mb-3">รายชื่อ</h4>
+          <div className="space-y-2 max-h-[300px] overflow-y-auto pr-2">
+            {Object.keys(DEMO_USERS).map(k => (
+              <div key={k} className="p-3 border rounded-xl flex justify-between items-center bg-white opacity-60">
+                <div>
+                  <p className="font-bold text-sm">{DEMO_USERS[k].name}</p>
+                  <p className="text-xs text-slate-500">@{k} (Demo)</p>
+                </div>
+              </div>
+            ))}
+            {dbUsers.map(u => (
+              <div key={u.id} className="p-3 border border-slate-200 rounded-xl flex justify-between items-center bg-white">
+                <div>
+                  <p className="font-bold text-sm">{u.name}</p>
+                  <p className="text-xs text-slate-500">@{u.userId} - {u.role}</p>
+                </div>
+                <button onClick={() => handleDelete(u.id)} className="text-red-500 text-xs font-bold px-2 py-1 bg-red-50 rounded hover:bg-red-100">ลบ</button>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+    </ModalLayout>
+  );
+}
+
+function RestrictionsModal({ restrictions, onClose, showToast }) {
+  const [form, setForm] = useState({ restrictionType: 'date', date: '', month: '', requestTypeRestriction: 'both' });
+  const [isLoading, setIsLoading] = useState(false);
+
+  const handleAdd = async (e) => {
+    e.preventDefault();
+    setIsLoading(true);
+    try {
+      const newRest = { 
+        restrictionType: form.restrictionType, 
+        requestTypeRestriction: form.requestTypeRestriction,
+        enabled: false,
+        createdAt: new Date().toISOString()
+      };
+      if (form.restrictionType === 'date') newRest.date = form.date;
+      else newRest.month = form.month;
+
+      const docRef = doc(collection(db, 'artifacts', appId, 'public', 'data', 'restrictions'));
+      await setDoc(docRef, newRest);
+      showToast('เพิ่มข้อจำกัดสำเร็จ', 'success');
+    } catch (err) {
+      showToast('เกิดข้อผิดพลาด', 'error');
+    }
+    setIsLoading(false);
+  };
+
+  const handleDelete = async (id) => {
+    try {
+      await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'restrictions', id));
+    } catch (err) { showToast('Error', 'error'); }
+  };
+
+  const handleToggle = async (id, currentVal) => {
+    try {
+      await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'restrictions', id), { enabled: !currentVal });
+    } catch (err) { showToast('Error', 'error'); }
+  };
+
+  return (
+    <ModalLayout title="จัดการข้อจำกัด (ปิดรับเวร)" onClose={onClose} width="max-w-2xl">
+      <div className="grid md:grid-cols-2 gap-6">
+        <div>
+          <h4 className="font-bold mb-3">เพิ่มข้อจำกัดใหม่</h4>
+          <form onSubmit={handleAdd} className="space-y-3 bg-slate-50 p-4 rounded-xl border border-slate-200">
+            <select value={form.restrictionType} onChange={e=>setForm({...form, restrictionType: e.target.value})} className="w-full p-2 border rounded-lg">
+              <option value="date">ปิดเฉพาะวัน</option>
+              <option value="month">ปิดทั้งเดือน</option>
+            </select>
+            {form.restrictionType === 'date' ? (
+              <input required type="date" value={form.date} onChange={e=>setForm({...form, date: e.target.value})} className="w-full p-2 border rounded-lg" />
+            ) : (
+              <input required type="month" value={form.month} onChange={e=>setForm({...form, month: e.target.value})} className="w-full p-2 border rounded-lg" />
+            )}
+            <select value={form.requestTypeRestriction} onChange={e=>setForm({...form, requestTypeRestriction: e.target.value})} className="w-full p-2 border rounded-lg">
+              <option value="both">ปิดทั้งหมด (Stop + Vacation)</option>
+              <option value="stop">ปิดเฉพาะ Stop</option>
+              <option value="vacation">ปิดเฉพาะ Vacation</option>
+            </select>
+            <button type="submit" disabled={isLoading} className="w-full bg-orange-500 text-white p-2 rounded-lg font-bold">เพิ่ม</button>
+          </form>
+        </div>
+        <div>
+          <h4 className="font-bold mb-3">รายการ</h4>
+          <div className="space-y-2 max-h-[300px] overflow-y-auto pr-2">
+            {restrictions.length === 0 && <p className="text-slate-500 text-sm">ไม่มีข้อมูล</p>}
+            {restrictions.map(r => (
+              <div key={r.id} className={`p-3 border rounded-xl ${r.enabled ? 'bg-slate-50 border-slate-200' : 'bg-orange-50 border-orange-200'}`}>
+                <div className="flex justify-between items-start mb-2">
+                  <div>
+                    <p className="font-bold text-sm">{r.restrictionType === 'date' ? r.date : r.month}</p>
+                    <p className="text-[10px] bg-white px-2 py-0.5 rounded border inline-block mt-1">เป้าหมาย: {r.requestTypeRestriction}</p>
+                  </div>
+                  <span className={`text-[10px] font-bold px-2 py-1 rounded ${r.enabled ? 'bg-green-100 text-green-700' : 'bg-red-100 text-red-700'}`}>
+                    {r.enabled ? 'อนุญาตแล้ว' : 'ถูกปิดกั้น'}
+                  </span>
+                </div>
+                <div className="flex gap-2">
+                  <button onClick={() => handleToggle(r.id, r.enabled)} className="flex-1 bg-white border shadow-sm text-xs py-1 rounded font-semibold text-slate-700 hover:bg-slate-50">
+                    {r.enabled ? 'เปลี่ยนเป็น ปิดกั้น' : 'เปลี่ยนเป็น อนุญาต'}
+                  </button>
+                  <button onClick={() => handleDelete(r.id)} className="px-3 bg-red-100 text-red-600 rounded text-xs font-bold hover:bg-red-200">ลบ</button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+    </ModalLayout>
+  );
+}
+
+function ModalLayout({ title, children, onClose, width = 'max-w-md' }) {
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/40 backdrop-blur-sm">
+      <div className={`bg-white rounded-2xl shadow-xl w-full ${width} overflow-hidden flex flex-col max-h-[90vh]`}>
+        <div className="flex justify-between items-center p-4 md:p-6 border-b border-slate-100">
+          <h3 className="font-bold text-lg text-slate-800">{title}</h3>
+          <button onClick={onClose} className="p-2 bg-slate-100 hover:bg-slate-200 text-slate-500 rounded-full transition">
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+        <div className="p-4 md:p-6 overflow-y-auto">
+          {children}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function Toast({ message, type }) {
+  return (
+    <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-[100] animate-bounce">
+      <div className={`px-6 py-3 rounded-full shadow-lg font-semibold flex items-center gap-2 text-sm
+        ${type === 'success' ? 'bg-green-600 text-white' : type === 'error' ? 'bg-red-600 text-white' : 'bg-slate-800 text-white'}
+      `}>
+        {type === 'success' && <CheckCircle className="w-4 h-4"/>}
+        {type === 'error' && <AlertCircle className="w-4 h-4"/>}
+        {message}
+      </div>
+    </div>
+  );
+}
